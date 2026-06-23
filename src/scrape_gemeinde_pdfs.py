@@ -17,6 +17,7 @@ import re
 import base64
 from pathlib import Path
 from urllib.parse import urljoin, urlparse, parse_qs, unquote
+from collections import deque
 
 LOG = logging.getLogger('scraper')
 sleep = time.sleep
@@ -54,6 +55,7 @@ def load_gemeinden_from_csv(csv_path):
 def search_duckduckgo_html(query, max_results=20, session=None, backoff=1.0):
     if session is None:
         session = requests.Session()
+    session.headers.update({'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'})
     base = 'https://html.duckduckgo.com/html/'
     params = {'q': query}
     attempts = 3
@@ -144,6 +146,63 @@ def extract_pdf_links_from_page(url, session=None):
     return list(found)
 
 
+def crawl_site_for_pdfs(start_url, session=None, max_pages=200):
+    if session is None:
+        session = requests.Session()
+    q = deque([start_url])
+    visited = set()
+    pdfs = set()
+    pages = 0
+    root_netloc = urlparse(start_url).netloc
+    headers = {'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64)'}
+    while q and pages < max_pages:
+        url = q.popleft()
+        if url in visited:
+            continue
+        visited.add(url)
+        pages += 1
+        try:
+            r = session.get(url, timeout=15, headers=headers)
+            r.raise_for_status()
+            html = r.text
+        except Exception:
+            continue
+        # collect PDF links
+        for m in re.findall(r'href=["\']([^"\']+\.pdf(?:\?[^"\']*)?)["\']', html, flags=re.I):
+            pdfs.add(urljoin(url, m))
+        for m in re.findall(r'(https?://[^"\'\s>]+\.pdf(?:\?[^\s>]+)?)', html, flags=re.I):
+            pdfs.add(m)
+        # find internal links to follow
+        for a in re.findall(r'href=["\']([^"\']+)["\']', html, flags=re.I):
+            href = a.strip()
+            if href.startswith('#'):
+                continue
+            joined = urljoin(url, href)
+            parsed = urlparse(joined)
+            if parsed.netloc and parsed.netloc.endswith(root_netloc):
+                if joined not in visited:
+                    q.append(joined)
+    return list(pdfs)
+
+
+def fetch_sitemap_pdfs(domain, session=None):
+    if session is None:
+        session = requests.Session()
+    candidates = [f'https://{domain}/sitemap.xml', f'https://{domain}/sitemap_index.xml']
+    pdfs = set()
+    for s in candidates:
+        try:
+            r = session.get(s, timeout=15)
+            if r.status_code != 200:
+                continue
+            for m in re.findall(r'<loc>([^<]+)</loc>', r.text, flags=re.I):
+                if m.lower().endswith('.pdf'):
+                    pdfs.add(m)
+        except Exception:
+            continue
+    return list(pdfs)
+
+
 def filter_pdf_urls(urls):
     return [u for u in urls if u.lower().endswith('.pdf') or '.pdf?' in u.lower()]
 
@@ -186,22 +245,25 @@ def extract_text_from_pdf(path, max_pages=20):
     return '\n'.join(texts)
 
 
-def call_llm_confirm_and_extract(openai_key, text_snippet, gemeinde, term, model='gpt-3.5-turbo'):
+def call_llm_confirm_and_extract(openai_key, text_snippet, gemeinde, terms, model='gpt-3.5-turbo'):
     if not openai_key:
         LOG.info('No OPENAI key available; skipping LLM check')
-        return {'confirmed': None, 'date': None, 'raw': None}
+        return {'confirmed': None, 'date': None, 'raw': None, 'matched_categories': []}
     try:
         import openai
     except Exception:
         LOG.warning('openai package missing; install with pip install openai')
-        return {'confirmed': None, 'date': None, 'raw': None}
+        return {'confirmed': None, 'date': None, 'raw': None, 'matched_categories': []}
 
+    terms_str = ', '.join(terms)
     messages = [
-        {"role": "system", "content": "You are an assistant that reads municipal legal texts and extracts whether a document pertains to a given municipality and the date it became effective."},
+        {"role": "system", "content": "You are an assistant that reads municipal legal texts and extracts whether a document pertains to a given municipality and any of the specified search categories."},
         {"role": "user", "content": (
-            f"Gemeinde: {gemeinde}\nSearch term: {term}\n\n"
+            f"Gemeinde: {gemeinde}\nSearch categories: {terms_str}\n\n"
             "Here is an excerpt from a PDF (this is the first 4 pages and may be partial).\n"
-            "Answer in JSON with keys: confirmed (true/false), date (YYYY-MM-DD or year if only year), and explanation.\n\nExcerpt:\n" + text_snippet[:4000]
+            "Answer in JSON with keys: confirmed (true if the document relates to any of the search categories for this municipality, false otherwise), "
+            "matched_categories (list of search categories that match, empty if none), "
+            "date (YYYY-MM-DD or year if only year), and explanation.\n\nExcerpt:\n" + text_snippet[:4000]
         )}
     ]
 
@@ -326,6 +388,7 @@ def main():
 
             # Search for each term separately and collect unique PDF URLs
             pdf_urls = []
+            pages_all = []
             if args.dry_run:
                 pdf_urls = []
             else:
@@ -343,6 +406,7 @@ def main():
                     # If no direct PDF hits for this term, visit pages via Bing
                     if (not term_pdf_urls) and args.visit_pages:
                         pages = search_bing_pages(query, max_results=args.max_results, session=session)
+                        pages_all.extend(pages)
                         for p in pages:
                             page_pdfs = extract_pdf_links_from_page(p, session=session)
                             for pu in page_pdfs:
@@ -366,6 +430,50 @@ def main():
                                     for pu in page_pdfs:
                                         if pu not in pdf_urls:
                                             pdf_urls.append(pu)
+                    # If still nothing found, try site-limited searches on discovered domains
+                    if (not pdf_urls) and pages_all:
+                        domains = set()
+                        for p in pages_all:
+                            try:
+                                d = urlparse(p).netloc
+                                if d.startswith('www.'):
+                                    d = d[4:]
+                                domains.add(d)
+                            except Exception:
+                                continue
+                        for domain in domains:
+                            for term in terms:
+                                squery = f"site:{domain} {term}"
+                                if not args.no_filetype:
+                                    squery = squery + ' filetype:pdf'
+                                LOG.info('Site-limited search: %s', squery)
+                                urls = search_bing_pages(squery, max_results=args.max_results, session=session)
+                                for u in urls:
+                                    if u not in pdf_urls and u.lower().endswith('.pdf'):
+                                        pdf_urls.append(u)
+                    # Final fallback: crawl the municipality site for PDF links
+                    if (not pdf_urls):
+                        for domain in domains:
+                            start_url = 'https://' + domain
+                            LOG.info('Crawling site for PDFs: %s (max_pages=200)', start_url)
+                            try:
+                                site_pdfs = crawl_site_for_pdfs(start_url, session=session, max_pages=200)
+                                for sp in site_pdfs:
+                                    if sp not in pdf_urls:
+                                        pdf_urls.append(sp)
+                            except Exception as e:
+                                LOG.debug('Site crawl failed for %s: %s', domain, e)
+                        # also try sitemap parsing for PDFs
+                        if (not pdf_urls):
+                            for domain in domains:
+                                try:
+                                    LOG.info('Checking sitemap for PDFs on: %s', domain)
+                                    sm = fetch_sitemap_pdfs(domain, session=session)
+                                    for p in sm:
+                                        if p not in pdf_urls:
+                                            pdf_urls.append(p)
+                                except Exception as e:
+                                    LOG.debug('Sitemap check failed for %s: %s', domain, e)
 
             tried = 0
             try:
